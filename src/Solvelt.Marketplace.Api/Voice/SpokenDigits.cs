@@ -51,7 +51,20 @@ public static class SpokenDigits
             else if (token.Length == 1 && token[0] is >= '1' and <= '9') chosen = token;
             else if (ExactNumbers.TryGetValue(token, out var d)) chosen = d.ToString();
         }
-        return chosen;
+        return chosen ?? LoneTwo(speech);
+    }
+
+    private static readonly HashSet<string> TwoSoundAlikes = new(StringComparer.OrdinalIgnoreCase) { "to", "too" };
+    private static readonly HashSet<string> MenuFillers = new(StringComparer.OrdinalIgnoreCase) { "option", "number", "please", "um", "uh" };
+
+    /// <summary>
+    /// Decision V-67: SignalWire often writes a caller's lone "two" as "to" or "too", and the menu then fell to option 1. When NOTHING else counted, an answer that is only "to"/"too"
+    /// (optionally with "option", "number", "please") is 2. Inside a sentence the words stay ordinary words ("I want to try three" is 3, "go for it" is nothing), and the other sound-alikes still never choose.
+    /// </summary>
+    private static string? LoneTwo(string? speech)
+    {
+        var words = Tokens(speech).Where(t => !MenuFillers.Contains(t)).ToList();
+        return words.Count == 1 && TwoSoundAlikes.Contains(words[0]) ? "2" : null;
     }
 
     /// <summary>Digits as something to read out: "4, 7, 2" (each digit a word-sized beat for the voice).</summary>

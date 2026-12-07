@@ -39,6 +39,9 @@ public sealed class RealtimeBridge(WebSocket phone, WebSocket upstream, VoiceCal
     private bool _formatNoted;
     private long _speechStopped;
     private bool _endAfterResponse, _dtmfTransfer, _responseActive;
+    private volatile bool _upstreamLost;   // V-67: the model side reported an account-level error
+    /// <summary>Realtime error codes that mean the session can never answer (V-67): the account, not the call, is the problem.</summary>
+    internal static readonly HashSet<string> FatalErrorCodes = new(StringComparer.Ordinal) { "credit_balance_exhausted", "insufficient_quota", "billing_hard_limit_reached", "invalid_api_key", "account_deactivated" };
     /// <summary>What the PHONE is playing (marks SignalWire echoes), not what the model has generated: the model is "done" seconds before the phone is (V-12).</summary>
     private readonly PhonePlayback _playback = new(time);
     /// <summary>True when the stream ended for a keypad step: the call goes on and the next stream resumes it. Decided BEFORE either socket is closed, because SignalWire's next instruction can arrive the moment the phone socket closes and clear the step.</summary>
@@ -74,6 +77,13 @@ public sealed class RealtimeBridge(WebSocket phone, WebSocket upstream, VoiceCal
             upLoop = PumpAsync(upstream, HandleUpAsync, token);
             await Task.WhenAny(phoneLoop, upLoop);
             if (_dtmfTransfer) outcome = VoiceOutcome.Transferred;
+            // V-67: the model's side went away while the caller was still on the line (an account error such as no credit, or the session closed): not a hang-up, not a keypad step,
+            // not an end we asked for. The call ends as VendorLost, so the platform says its apology (after-stream) instead of a silent hang-up.
+            else if (_upstreamLost || (upLoop.IsCompleted && !phoneLoop.IsCompleted && !_endAfterResponse && state.KeypadStep is null && phone.State == WebSocketState.Open))
+            {
+                outcome = VoiceOutcome.VendorLost;
+                logger.LogWarning("Voice call {Call}: the model session ended while the caller was on the line; the platform apologises.", call.Id);
+            }
         }
         catch (OperationCanceledException) { logger.LogInformation("Voice call {Call} reached its time limit or was cancelled.", call.Id); }
         catch (WebSocketException) { logger.LogWarning("Voice call {Call}: a socket closed abnormally.", call.Id); }
@@ -82,6 +92,7 @@ public sealed class RealtimeBridge(WebSocket phone, WebSocket upstream, VoiceCal
             KeypadPause = state.KeypadStep is not null;
             cts.Cancel();
             try { await Task.WhenAll(phoneLoop, upLoop, _calls); } catch (Exception) { /* both loops end by cancellation or a closed socket */ }
+            if (_upstreamLost && outcome == VoiceOutcome.Abandoned) outcome = VoiceOutcome.VendorLost;   // V-67: also when the cancellation surfaced as an exception above
             // The call's record is closed FIRST: it must not wait for a close handshake with a peer that may answer slowly or never (that wait once made the end of a call
             // visible seconds late, and a test of it flaky). Then both sockets are closed without waiting for the peer's acknowledgement.
             if (!KeypadPause) await store.EndAsync(call.Id, outcome, CancellationToken.None);   // a keypad step pauses the call: the next stream resumes it
@@ -195,7 +206,10 @@ public sealed class RealtimeBridge(WebSocket phone, WebSocket upstream, VoiceCal
                 await HandleResponseDoneAsync(m, ct);
                 break;
             case "error":
-                logger.LogWarning("Voice call {Call}: the model session reported an error ({Code}).", call.Id, m.TryGetProperty("error", out var e) ? Str(e, "code") : null);
+                var code = m.TryGetProperty("error", out var e) ? Str(e, "code") : null;
+                logger.LogWarning("Voice call {Call}: the model session reported an error ({Code}).", call.Id, code);
+                // V-67: an account-level error means no answer will ever come: end the call now (the platform apologises) instead of leaving the caller in silence
+                if (code is not null && FatalErrorCodes.Contains(code)) { _upstreamLost = true; _cts.Cancel(); }
                 break;
         }
     }

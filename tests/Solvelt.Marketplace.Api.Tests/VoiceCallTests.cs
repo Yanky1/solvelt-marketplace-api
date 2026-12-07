@@ -268,6 +268,56 @@ public class VoiceCallTests
     }
 
     [Fact]
+    public async Task An_account_error_from_the_model_ends_the_call_with_the_platform_apology_not_silence()
+    {
+        // V-67: the live line on 2026-12-07: OpenAI answered every call with credit_balance_exhausted and the caller heard nothing before the hang-up
+        var fake = new FakeRealtime();
+        using var f = VoiceFactory.Create(fake);
+        var c = f.CreateClient();
+        using var phone = await FakePhone.Connect(f, await VoiceFactory.Answer(c, "CA-credit"));
+        await phone.Start();
+        await fake.Wait("session.update");
+        await fake.Send(new { type = "error", error = new { type = "invalid_request_error", code = "credit_balance_exhausted", message = "no credit" } });
+        Assert.True(await phone.WaitClosed());
+        var call = await FakeRealtime.Poll(() => Db(f, db => db.VoiceCalls.AsNoTracking().Where(x => x.EndedAt != null).FirstOrDefaultAsync()).Result, 5);
+        Assert.Equal(VoiceOutcome.VendorLost, call.Outcome);
+        var after = XDocument.Parse(await (await VoiceFactory.Hook(c, VoiceEndpoints.AfterStreamPath, "CA-credit")).Content.ReadAsStringAsync()).Root!;
+        Assert.Contains(PipelineScripts.VendorLost, after.Descendants("Say").Select(e => e.Value));
+        Assert.NotNull(after.Element("Hangup"));
+    }
+
+    [Fact]
+    public async Task A_model_error_that_is_not_about_the_account_keeps_the_call_going()
+    {
+        var fake = new FakeRealtime();
+        using var f = VoiceFactory.Create(fake);
+        using var phone = await FakePhone.Connect(f, await VoiceFactory.Answer(f.CreateClient()));
+        await phone.Start();
+        await fake.Wait("session.update");
+        await fake.Send(new { type = "error", error = new { type = "invalid_request_error", code = "response_cancel_not_active", message = "nothing to cancel" } });
+        await fake.Send(new { type = "response.output_audio.delta", item_id = "i1", delta = Audio });
+        await phone.Wait("media");   // the session is still talking to the caller
+        Assert.Null(await Db(f, db => db.VoiceCalls.AsNoTracking().Where(x => x.EndedAt != null).FirstOrDefaultAsync()));
+    }
+
+    [Fact]
+    public async Task The_model_session_dropping_while_the_caller_is_on_the_line_ends_with_the_apology()
+    {
+        var fake = new FakeRealtime();
+        using var f = VoiceFactory.Create(fake);
+        var c = f.CreateClient();
+        using var phone = await FakePhone.Connect(f, await VoiceFactory.Answer(c, "CA-drop"));
+        await phone.Start();
+        await fake.Wait("session.update");
+        await fake.Dispose2();
+        Assert.True(await phone.WaitClosed());
+        var call = await FakeRealtime.Poll(() => Db(f, db => db.VoiceCalls.AsNoTracking().Where(x => x.EndedAt != null).FirstOrDefaultAsync()).Result, 5);
+        Assert.Equal(VoiceOutcome.VendorLost, call.Outcome);
+        var after = XDocument.Parse(await (await VoiceFactory.Hook(c, VoiceEndpoints.AfterStreamPath, "CA-drop")).Content.ReadAsStringAsync()).Root!;
+        Assert.Contains(PipelineScripts.VendorLost, after.Descendants("Say").Select(e => e.Value));
+    }
+
+    [Fact]
     public async Task A_model_session_that_cannot_open_ends_the_call_with_a_503_and_no_leak()
     {
         var fake = new FakeRealtime { Fail = true };

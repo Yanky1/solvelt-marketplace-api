@@ -57,6 +57,18 @@ public sealed class VoiceSpokenCodeTests
     public void The_menu_takes_exact_number_words_and_digits_the_last_one_wins_and_sound_alikes_never_choose(string said, string? expected)
         => Assert.Equal(expected, SpokenDigits.Choice(said));
 
+    [Theory]
+    [InlineData("to", "2")]                                                                          // V-67: the recogniser's spelling of a lone "two"
+    [InlineData("Too.", "2")]
+    [InlineData("option to", "2")]
+    [InlineData("number too please", "2")]
+    [InlineData("to to", null)]                                                                      // only a single lone word counts
+    [InlineData("I want to", null)]                                                                  // inside a sentence it is an ordinary word
+    [InlineData("go to three", "3")]                                                                 // an exact number always wins
+    [InlineData("for", null)]                                                                        // the other sound-alikes still never choose
+    public void A_lone_to_or_too_on_the_menu_is_two(string said, string? expected)
+        => Assert.Equal(expected, SpokenDigits.Choice(said));
+
     [Fact]
     public void The_code_step_still_takes_the_sound_alikes_that_the_menu_refuses() => Assert.Equal("4281", SpokenDigits.Parse("for to ate won"));
 
